@@ -1,0 +1,27 @@
+[package]
+name = "rotune"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "An iPod-inspired terminal music player"
+license = "MIT"
+repository = "https://github.com/abcdlsj/rotune"
+keywords = ["music", "tui", "player", "ratatui"]
+categories = ["command-line-utilities", "multimedia::audio"]
+
+[dependencies]
+anyhow = "1.0"
+crossterm = "0.28"
+home = "0.5"
+ratatui = "0.29"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+unicode-width = "0.2"
+
+[dev-dependencies]
+tempfile = "3.23"
+
+[profile.release]
+lto = "thin"
+strip = true
