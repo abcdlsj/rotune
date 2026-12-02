@@ -1,12 +1,13 @@
 use std::{
+    collections::HashMap,
+    path::Path,
     sync::mpsc::{self, Receiver, Sender},
     thread,
     time::{Duration, Instant},
 };
 
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::{Terminal, backend::Backend};
+use eframe::egui::{self, FontData, FontDefinitions, FontFamily, TextureHandle, TextureOptions};
 
 use crate::{
     api::{MusicApi, QUALITY_LEVELS, Stream, Track},
@@ -15,7 +16,7 @@ use crate::{
     ui,
 };
 
-const TICK_RATE: Duration = Duration::from_millis(200);
+const TICK_RATE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum View {
@@ -31,7 +32,7 @@ impl View {
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::Search => "搜索",
+            Self::Search => "发现",
             Self::Queue => "播放队列",
             Self::History => "最近播放",
             Self::Lyrics => "歌词",
@@ -39,25 +40,32 @@ impl View {
     }
 }
 
-#[derive(Clone, Debug)]
-pub enum InputMode {
-    Normal,
-    Search(String),
-    Playlist(String),
+struct DecodedCover {
+    size: [usize; 2],
+    rgba: Vec<u8>,
 }
 
 enum TaskResult {
     Search(String, Result<Vec<Track>, String>),
     Playlist(Result<Vec<Track>, String>),
     Prepared(Track, Result<(Stream, String), String>),
+    Cover(String, Result<DecodedCover, String>),
+}
+
+enum CoverState {
+    Loading,
+    Ready(TextureHandle),
+    Failed,
 }
 
 pub struct App {
     pub view: View,
-    pub input: InputMode,
+    pub search_query: String,
+    pub playlist_id: String,
     pub results: Vec<Track>,
     pub state: State,
     pub cursor: usize,
+    pub flow_position: f32,
     pub current: Option<Track>,
     pub current_quality: String,
     pub lyrics: String,
@@ -65,32 +73,39 @@ pub struct App {
     pub status: String,
     pub busy: bool,
     pub player_ready: bool,
-    pub should_quit: bool,
     api: MusicApi,
     player: Option<Player>,
+    covers: HashMap<String, CoverState>,
     tx: Sender<TaskResult>,
     rx: Receiver<TaskResult>,
     last_active: bool,
+    last_tick: Instant,
 }
 
 impl App {
-    pub fn new() -> Result<Self> {
+    pub fn new(creation_context: &eframe::CreationContext<'_>) -> Result<Self> {
+        configure_fonts(&creation_context.egui_ctx);
+        ui::configure(&creation_context.egui_ctx);
+
         let api = MusicApi::new()?;
         let state = State::load();
         let (tx, rx) = mpsc::channel();
         let player = Player::discover();
         let player_ready = player.is_ok();
         let status = if player_ready {
-            "按 / 搜索音乐，Enter 播放".to_owned()
+            "搜索一首歌，转动封面开始播放".to_owned()
         } else {
-            "未找到 mpv：搜索可用，播放前请安装 mpv".to_owned()
+            "mpv not found. Browsing only.".to_owned()
         };
+
         Ok(Self {
             view: View::Search,
-            input: InputMode::Normal,
+            search_query: String::new(),
+            playlist_id: String::new(),
             results: Vec::new(),
             state,
             cursor: 0,
+            flow_position: 0.0,
             current: None,
             current_quality: String::new(),
             lyrics: String::new(),
@@ -101,33 +116,14 @@ impl App {
             status,
             busy: false,
             player_ready,
-            should_quit: false,
             api,
             player: player.ok(),
+            covers: HashMap::new(),
             tx,
             rx,
             last_active: false,
+            last_tick: Instant::now(),
         })
-    }
-
-    pub fn run<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<()> {
-        let mut last_tick = Instant::now();
-        while !self.should_quit {
-            terminal.draw(|frame| ui::draw(frame, self))?;
-            let timeout = TICK_RATE.saturating_sub(last_tick.elapsed());
-            if event::poll(timeout)?
-                && let Event::Key(key) = event::read()?
-                && key.kind == KeyEventKind::Press
-            {
-                self.on_key(key);
-            }
-            if last_tick.elapsed() >= TICK_RATE {
-                self.tick();
-                last_tick = Instant::now();
-            }
-        }
-        let _ = self.state.save();
-        Ok(())
     }
 
     pub fn visible_tracks(&self) -> &[Track] {
@@ -143,156 +139,20 @@ impl App {
         self.visible_tracks().get(self.cursor)
     }
 
-    fn on_key(&mut self, key: KeyEvent) {
-        match &mut self.input {
-            InputMode::Normal => self.on_normal_key(key),
-            InputMode::Search(_) | InputMode::Playlist(_) => self.on_input_key(key),
-        }
-    }
-
-    fn on_input_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc => self.input = InputMode::Normal,
-            KeyCode::Backspace => match &mut self.input {
-                InputMode::Search(value) | InputMode::Playlist(value) => {
-                    value.pop();
-                }
-                InputMode::Normal => {}
-            },
-            KeyCode::Enter => {
-                let mode = std::mem::replace(&mut self.input, InputMode::Normal);
-                match mode {
-                    InputMode::Search(value) if !value.trim().is_empty() => {
-                        self.start_search(value.trim().to_owned());
-                    }
-                    InputMode::Playlist(value) if value.trim().parse::<u64>().is_ok() => {
-                        self.start_playlist(value.trim().to_owned());
-                    }
-                    InputMode::Playlist(_) => self.status = "歌单 ID 必须是数字".to_owned(),
-                    _ => {}
-                }
-            }
-            KeyCode::Char(character)
-                if !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !key.modifiers.contains(KeyModifiers::ALT) =>
-            {
-                match &mut self.input {
-                    InputMode::Search(value) | InputMode::Playlist(value) => value.push(character),
-                    InputMode::Normal => {}
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn on_normal_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.should_quit = true;
-            }
-            KeyCode::Char('/') => self.input = InputMode::Search(String::new()),
-            KeyCode::Char('o') => self.input = InputMode::Playlist(String::new()),
-            KeyCode::Tab => self.cycle_view(1),
-            KeyCode::BackTab => self.cycle_view(-1),
-            KeyCode::Char('1') => self.set_view(View::Search),
-            KeyCode::Char('2') => self.set_view(View::Queue),
-            KeyCode::Char('3') => self.set_view(View::History),
-            KeyCode::Char('4') | KeyCode::Char('l') => self.set_view(View::Lyrics),
-            KeyCode::Up | KeyCode::Char('k') => self.move_cursor(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.move_cursor(1),
-            KeyCode::Enter => self.prepare_selected(),
-            KeyCode::Char('a') => self.add_selected(),
-            KeyCode::Delete | KeyCode::Char('x') if self.view == View::Queue => {
-                self.remove_selected();
-            }
-            KeyCode::Char(' ') => self.toggle_pause(),
-            KeyCode::Left | KeyCode::Char('h') => self.seek(-10),
-            KeyCode::Right => self.seek(10),
-            KeyCode::Char('+') | KeyCode::Char('=') => self.change_volume(5.0),
-            KeyCode::Char('-') => self.change_volume(-5.0),
-            KeyCode::Char('n') => self.play_relative(1),
-            KeyCode::Char('p') => self.play_relative(-1),
-            KeyCode::Char('v') => self.cycle_quality(),
-            _ => {}
-        }
-    }
-
-    fn tick(&mut self) {
-        while let Ok(message) = self.rx.try_recv() {
-            self.busy = false;
-            match message {
-                TaskResult::Search(keyword, Ok(tracks)) => {
-                    self.results = tracks;
-                    self.state.remember_search(keyword);
-                    self.set_view(View::Search);
-                    self.status = format!("找到 {} 首歌曲", self.results.len());
-                    let _ = self.state.save();
-                }
-                TaskResult::Playlist(Ok(tracks)) => {
-                    let count = tracks.len();
-                    for track in tracks {
-                        if !self.state.queue.iter().any(|item| item.id == track.id) {
-                            self.state.queue.push(track);
-                        }
-                    }
-                    self.set_view(View::Queue);
-                    self.status = format!("歌单已载入，共 {count} 首");
-                    let _ = self.state.save();
-                }
-                TaskResult::Prepared(track, Ok((stream, lyrics))) => {
-                    self.lyrics = lyrics;
-                    self.current_quality = format!("{} ({})", stream.label, stream.quality);
-                    let play_result = self
-                        .player
-                        .as_mut()
-                        .ok_or_else(|| "未找到 mpv".to_owned())
-                        .and_then(|player| {
-                            player.play(&stream.url).map_err(|error| error.to_string())
-                        });
-                    match play_result {
-                        Ok(()) => {
-                            self.current = Some(track.clone());
-                            self.state.remember_play(track);
-                            self.status = format!("正在播放 · {}", stream.label);
-                            self.last_active = true;
-                            let _ = self.state.save();
-                        }
-                        Err(error) => self.status = format!("播放失败：{error}"),
-                    }
-                }
-                TaskResult::Search(_, Err(error)) => self.status = format!("搜索失败：{error}"),
-                TaskResult::Playlist(Err(error)) => self.status = format!("歌单加载失败：{error}"),
-                TaskResult::Prepared(_, Err(error)) => self.status = format!("解析失败：{error}"),
-            }
-        }
-
-        if let Some(player) = &mut self.player {
-            let active = player.is_active();
-            if active {
-                self.snapshot = player.poll();
-            } else if self.last_active {
-                self.last_active = false;
-                self.play_relative(1);
-            }
-        }
-    }
-
-    fn set_view(&mut self, view: View) {
+    pub fn set_view(&mut self, view: View) {
         self.view = view;
         self.cursor = 0;
+        self.flow_position = 0.0;
     }
 
-    fn cycle_view(&mut self, delta: isize) {
-        let current = View::ALL
-            .iter()
-            .position(|item| *item == self.view)
-            .unwrap_or(0);
-        let next = (current as isize + delta).rem_euclid(View::ALL.len() as isize) as usize;
-        self.set_view(View::ALL[next]);
+    pub fn select_index(&mut self, index: usize) {
+        let len = self.visible_tracks().len();
+        if len > 0 {
+            self.cursor = index.min(len - 1);
+        }
     }
 
-    fn move_cursor(&mut self, delta: isize) {
+    pub fn move_selection(&mut self, delta: isize) {
         let len = self.visible_tracks().len();
         if len == 0 {
             self.cursor = 0;
@@ -301,9 +161,9 @@ impl App {
         self.cursor = (self.cursor as isize + delta).clamp(0, len as isize - 1) as usize;
     }
 
-    fn start_search(&mut self, keyword: String) {
-        if self.busy {
-            self.status = "已有任务正在处理".to_owned();
+    pub fn start_search(&mut self, repaint: egui::Context) {
+        let keyword = self.search_query.trim().to_owned();
+        if keyword.is_empty() || self.busy {
             return;
         }
         self.busy = true;
@@ -313,12 +173,17 @@ impl App {
         thread::spawn(move || {
             let result = api.search(&keyword).map_err(|error| error.to_string());
             let _ = tx.send(TaskResult::Search(keyword, result));
+            repaint.request_repaint();
         });
     }
 
-    fn start_playlist(&mut self, id: String) {
+    pub fn start_playlist(&mut self, repaint: egui::Context) {
+        let id = self.playlist_id.trim().to_owned();
         if self.busy {
-            self.status = "已有任务正在处理".to_owned();
+            return;
+        }
+        if id.parse::<u64>().is_err() {
+            self.status = "Invalid playlist ID.".to_owned();
             return;
         }
         self.busy = true;
@@ -328,20 +193,20 @@ impl App {
         thread::spawn(move || {
             let result = api.playlist(&id).map_err(|error| error.to_string());
             let _ = tx.send(TaskResult::Playlist(result));
+            repaint.request_repaint();
         });
     }
 
-    fn prepare_selected(&mut self) {
+    pub fn prepare_selected(&mut self, repaint: egui::Context) {
         let Some(track) = self.selected().cloned() else {
-            self.status = "当前列表没有可播放的歌曲".to_owned();
+            self.status = "No track selected.".to_owned();
             return;
         };
-        self.prepare(track);
+        self.prepare(track, repaint);
     }
 
-    fn prepare(&mut self, track: Track) {
+    fn prepare(&mut self, track: Track, repaint: egui::Context) {
         if self.busy {
-            self.status = "已有任务正在处理".to_owned();
             return;
         }
         self.busy = true;
@@ -358,59 +223,61 @@ impl App {
                 })
                 .map_err(|error| error.to_string());
             let _ = tx.send(TaskResult::Prepared(track, result));
+            repaint.request_repaint();
         });
     }
 
-    fn add_selected(&mut self) {
+    pub fn add_selected(&mut self) {
         let Some(track) = self.selected().cloned() else {
             return;
         };
         if self.state.queue.iter().any(|item| item.id == track.id) {
-            self.status = "这首歌已在播放队列中".to_owned();
+            self.status = "这首歌已经在播放队列中".to_owned();
         } else {
-            self.status = format!("已加入队列 · {}", track.name);
+            self.status = format!("已加入播放队列 · {}", track.name);
             self.state.queue.push(track);
             let _ = self.state.save();
         }
     }
 
-    fn remove_selected(&mut self) {
-        if self.cursor < self.state.queue.len() {
+    pub fn remove_selected(&mut self) {
+        if self.view == View::Queue && self.cursor < self.state.queue.len() {
             let track = self.state.queue.remove(self.cursor);
             self.cursor = self.cursor.min(self.state.queue.len().saturating_sub(1));
-            self.status = format!("已移出队列 · {}", track.name);
+            self.flow_position = self.cursor as f32;
+            self.status = format!("已移出播放队列 · {}", track.name);
             let _ = self.state.save();
         }
     }
 
-    fn toggle_pause(&mut self) {
+    pub fn toggle_pause(&mut self) {
         if let Some(player) = &mut self.player
             && let Err(error) = player.toggle_pause()
         {
-            self.status = format!("暂停失败：{error}");
+            self.status = format!("Pause failed: {error}");
         }
     }
 
-    fn seek(&mut self, seconds: i64) {
+    pub fn seek(&mut self, seconds: i64) {
         if let Some(player) = &mut self.player
             && let Err(error) = player.seek(seconds)
         {
-            self.status = format!("跳转失败：{error}");
+            self.status = format!("Seek failed: {error}");
         }
     }
 
-    fn change_volume(&mut self, delta: f64) {
+    pub fn change_volume(&mut self, volume: f64) {
         if let Some(player) = &mut self.player {
-            let volume = (self.snapshot.volume + delta).clamp(0.0, 100.0);
-            if player.set_volume(volume).is_ok() {
-                self.snapshot.volume = volume;
-                self.status = format!("音量 {}%", volume.round());
+            let volume = volume.clamp(0.0, 100.0);
+            match player.set_volume(volume) {
+                Ok(()) => self.snapshot.volume = volume,
+                Err(error) => self.status = format!("Volume failed: {error}"),
             }
         }
     }
 
-    fn play_relative(&mut self, delta: isize) {
-        if self.state.queue.is_empty() {
+    pub fn play_relative(&mut self, delta: isize, repaint: egui::Context) {
+        if self.state.queue.is_empty() || self.busy {
             return;
         }
         let current = self.current.as_ref().and_then(|playing| {
@@ -426,14 +293,219 @@ impl App {
             None if delta < 0 => self.state.queue.len() - 1,
             None => 0,
         };
-        let track = self.state.queue[index].clone();
-        self.prepare(track);
+        self.prepare(self.state.queue[index].clone(), repaint);
     }
 
-    fn cycle_quality(&mut self) {
+    pub fn cycle_quality(&mut self) {
         self.state.quality = (self.state.quality + 1) % QUALITY_LEVELS.len();
         let (_, label) = QUALITY_LEVELS[self.state.quality];
-        self.status = format!("音质设为 {label}，下次播放生效");
+        self.status = format!("音质设为 {label}，下一首生效");
         let _ = self.state.save();
     }
+
+    pub fn quality_label(&self) -> &'static str {
+        QUALITY_LEVELS
+            .get(self.state.quality)
+            .map(|(_, label)| *label)
+            .unwrap_or("自动")
+    }
+
+    pub fn cover_texture(&self, url: &str) -> Option<&TextureHandle> {
+        match self.covers.get(url) {
+            Some(CoverState::Ready(texture)) => Some(texture),
+            _ => None,
+        }
+    }
+
+    pub fn ensure_cover(&mut self, track: &Track, repaint: egui::Context) {
+        let url = track.cover_url.trim();
+        if url.is_empty() || self.covers.contains_key(url) {
+            return;
+        }
+        self.covers.insert(url.to_owned(), CoverState::Loading);
+        let api = self.api.clone();
+        let tx = self.tx.clone();
+        let url = url.to_owned();
+        thread::spawn(move || {
+            let decoded = api
+                .cover(&url)
+                .and_then(|bytes| image::load_from_memory(&bytes).map_err(Into::into))
+                .map(|image| {
+                    let image = image.thumbnail(720, 720).to_rgba8();
+                    DecodedCover {
+                        size: [image.width() as usize, image.height() as usize],
+                        rgba: image.into_raw(),
+                    }
+                })
+                .map_err(|error| error.to_string());
+            let _ = tx.send(TaskResult::Cover(url, decoded));
+            repaint.request_repaint();
+        });
+    }
+
+    fn consume_tasks(&mut self, ctx: &egui::Context) {
+        while let Ok(message) = self.rx.try_recv() {
+            match message {
+                TaskResult::Search(keyword, Ok(tracks)) => {
+                    self.busy = false;
+                    self.results = tracks;
+                    self.state.remember_search(keyword);
+                    self.set_view(View::Search);
+                    self.status = format!("找到 {} 首歌曲", self.results.len());
+                    let _ = self.state.save();
+                }
+                TaskResult::Playlist(Ok(tracks)) => {
+                    self.busy = false;
+                    let count = tracks.len();
+                    for track in tracks {
+                        if !self.state.queue.iter().any(|item| item.id == track.id) {
+                            self.state.queue.push(track);
+                        }
+                    }
+                    self.set_view(View::Queue);
+                    self.status = format!("歌单已载入，共 {count} 首");
+                    let _ = self.state.save();
+                }
+                TaskResult::Prepared(track, Ok((stream, lyrics))) => {
+                    self.busy = false;
+                    self.lyrics = lyrics;
+                    self.current_quality = format!("{} · {}", stream.label, stream.quality);
+                    let play_result = self
+                        .player
+                        .as_mut()
+                        .ok_or_else(|| "mpv not found".to_owned())
+                        .and_then(|player| {
+                            player.play(&stream.url).map_err(|error| error.to_string())
+                        });
+                    match play_result {
+                        Ok(()) => {
+                            self.current = Some(track.clone());
+                            self.state.remember_play(track);
+                            self.status = format!("正在播放 · {}", stream.label);
+                            self.last_active = true;
+                            let _ = self.state.save();
+                        }
+                        Err(error) => self.status = format!("Playback failed: {error}"),
+                    }
+                }
+                TaskResult::Cover(url, Ok(decoded)) => {
+                    let color_image =
+                        egui::ColorImage::from_rgba_unmultiplied(decoded.size, &decoded.rgba);
+                    let texture = ctx.load_texture(
+                        format!("cover:{url}"),
+                        color_image,
+                        TextureOptions::LINEAR,
+                    );
+                    self.covers.insert(url, CoverState::Ready(texture));
+                }
+                TaskResult::Cover(url, Err(_)) => {
+                    self.covers.insert(url, CoverState::Failed);
+                }
+                TaskResult::Search(_, Err(error)) => {
+                    self.busy = false;
+                    self.status = format!("Search failed: {error}");
+                }
+                TaskResult::Playlist(Err(error)) => {
+                    self.busy = false;
+                    self.status = format!("Playlist failed: {error}");
+                }
+                TaskResult::Prepared(_, Err(error)) => {
+                    self.busy = false;
+                    self.status = format!("Resolve failed: {error}");
+                }
+            }
+        }
+    }
+
+    fn poll_player(&mut self, ctx: &egui::Context) {
+        if self.last_tick.elapsed() < TICK_RATE {
+            return;
+        }
+        self.last_tick = Instant::now();
+        if let Some(player) = &mut self.player {
+            let active = player.is_active();
+            if active {
+                self.snapshot = player.poll();
+                ctx.request_repaint_after(TICK_RATE);
+            } else if self.last_active {
+                self.last_active = false;
+                self.play_relative(1, ctx.clone());
+            }
+        }
+    }
+
+    fn animate_cover_flow(&mut self, ctx: &egui::Context) {
+        let distance = self.cursor as f32 - self.flow_position;
+        if distance.abs() > 0.002 {
+            self.flow_position += distance * 0.18;
+            ctx.request_repaint();
+        } else {
+            self.flow_position = self.cursor as f32;
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::ArrowLeft)) {
+            self.move_selection(-1);
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::ArrowRight)) {
+            self.move_selection(1);
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::Enter)) {
+            self.prepare_selected(ctx.clone());
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::Space)) {
+            self.toggle_pause();
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.consume_tasks(ctx);
+        self.poll_player(ctx);
+        self.handle_shortcuts(ctx);
+        self.animate_cover_flow(ctx);
+        ui::draw(ctx, self);
+
+        if self.busy {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = self.state.save();
+    }
+}
+
+fn configure_fonts(ctx: &egui::Context) {
+    let candidates = [
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "C:/Windows/Fonts/msyh.ttc",
+    ];
+    let Some((_, data)) = candidates
+        .iter()
+        .find_map(|path| std::fs::read(path).ok().map(|data| (Path::new(path), data)))
+    else {
+        return;
+    };
+
+    let mut fonts = FontDefinitions::default();
+    fonts
+        .font_data
+        .insert("system-cjk".to_owned(), FontData::from_owned(data).into());
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, "system-cjk".to_owned());
+    }
+    ctx.set_fonts(fonts);
 }

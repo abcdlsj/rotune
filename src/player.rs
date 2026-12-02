@@ -28,9 +28,8 @@ pub struct Player {
 
 impl Player {
     pub fn discover() -> Result<Self> {
-        let executable =
-            find_mpv().context("未找到 mpv。请安装 mpv，或用 ROTUNE_MPV 指定可执行文件")?;
-        let socket = env::temp_dir().join(format!("rotune-{}.sock", std::process::id()));
+        let executable = find_mpv().context("mpv not found. Install it or set CODA_MPV")?;
+        let socket = env::temp_dir().join(format!("coda-{}.sock", std::process::id()));
         Ok(Self {
             executable,
             socket,
@@ -57,19 +56,19 @@ impl Player {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .context("无法启动 mpv")?;
+            .context("Could not start mpv")?;
         self.child = Some(child);
 
         let deadline = Instant::now() + Duration::from_secs(2);
         while !self.socket.exists() && Instant::now() < deadline {
             if self.has_ended() {
-                bail!("mpv 启动后立即退出，请检查音频地址或 mpv 安装")
+                bail!("mpv exited")
             }
             thread::sleep(Duration::from_millis(20));
         }
         if !self.socket.exists() {
             self.stop();
-            bail!("等待 mpv IPC 超时")
+            bail!("mpv IPC timed out")
         }
         self.snapshot.elapsed = 0.0;
         self.snapshot.paused = false;
@@ -142,15 +141,15 @@ impl Player {
     }
 
     fn command(&self, command: Value) -> Result<Value> {
-        let mut stream = UnixStream::connect(&self.socket).context("无法连接 mpv IPC")?;
+        let mut stream = UnixStream::connect(&self.socket).context("mpv IPC unavailable")?;
         stream.set_read_timeout(Some(Duration::from_millis(250)))?;
         writeln!(stream, "{}", json!({ "command": command }))?;
         let mut response = String::new();
         BufReader::new(stream).read_line(&mut response)?;
-        let response: Value = serde_json::from_str(&response).context("mpv 返回了无效响应")?;
+        let response: Value = serde_json::from_str(&response).context("Invalid mpv response")?;
         if response.get("error").and_then(Value::as_str) != Some("success") {
             bail!(
-                "mpv 命令失败：{}",
+                "mpv error: {}",
                 response
                     .get("error")
                     .and_then(Value::as_str)
@@ -168,7 +167,7 @@ impl Drop for Player {
 }
 
 fn find_mpv() -> Option<PathBuf> {
-    let configured = env::var_os("ROTUNE_MPV").map(PathBuf::from);
+    let configured = env::var_os("CODA_MPV").map(PathBuf::from);
     let candidates = [
         configured,
         path_command("mpv"),

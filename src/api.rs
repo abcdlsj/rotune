@@ -18,12 +18,13 @@ pub const QUALITY_LEVELS: [(&str, &str); 6] = [
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Track {
-    #[serde(deserialize_with = "deserialize_id")]
     pub id: String,
     pub name: String,
     pub artist: String,
     pub album: String,
-    #[serde(default, alias = "duration")]
+    #[serde(default)]
+    pub cover_url: String,
+    #[serde(default)]
     pub duration_ms: u64,
 }
 
@@ -42,10 +43,10 @@ pub struct MusicApi {
 impl MusicApi {
     pub fn new() -> Result<Self> {
         let client = Client::builder()
-            .user_agent("Rotune/0.1")
+            .user_agent("Coda/0.1")
             .timeout(Duration::from_secs(15))
             .build()
-            .context("无法初始化网络客户端")?;
+            .context("HTTP client unavailable")?;
         Ok(Self { client })
     }
 
@@ -55,18 +56,18 @@ impl MusicApi {
             .get("data")
             .and_then(|data| data.get("songs").or(Some(data)))
             .and_then(Value::as_array)
-            .context("搜索接口没有返回歌曲列表")?;
+            .context("No search results")?;
         Ok(songs.iter().filter_map(normalize_track).collect())
     }
 
     pub fn playlist(&self, playlist_id: &str) -> Result<Vec<Track>> {
         let data = self.get("/163_playlist", &[("id", playlist_id)])?;
-        let payload = data.get("data").context("歌单接口没有返回数据")?;
+        let payload = data.get("data").context("No playlist data")?;
         let tracks = payload
             .get("tracks")
             .or_else(|| payload.as_array().map(|_| payload))
             .and_then(Value::as_array)
-            .context("歌单接口没有返回歌曲列表")?;
+            .context("No playlist tracks")?;
         Ok(tracks.iter().filter_map(normalize_track).collect())
     }
 
@@ -96,7 +97,7 @@ impl MusicApi {
                 });
             }
         }
-        bail!("这首歌没有可播放的音频地址")
+        bail!("No playable stream")
     }
 
     pub fn lyrics(&self, track_id: &str) -> Result<String> {
@@ -109,24 +110,31 @@ impl MusicApi {
             .to_owned())
     }
 
+    pub fn cover(&self, url: &str) -> Result<Vec<u8>> {
+        let response = self
+            .client
+            .get(url)
+            .send()
+            .context("Cover download failed")?
+            .error_for_status()
+            .context("Cover unavailable")?;
+        Ok(response.bytes().context("Invalid cover data")?.to_vec())
+    }
+
     fn get(&self, path: &str, params: &[(&str, &str)]) -> Result<Value> {
         let response = self
             .client
             .get(format!("{API_BASE}{path}"))
             .query(params)
             .send()
-            .with_context(|| format!("请求 {path} 失败"))?
+            .with_context(|| format!("Request failed: {path}"))?
             .error_for_status()
-            .with_context(|| format!("接口 {path} 返回错误状态"))?;
-        let body: Value = response.json().context("接口返回的 JSON 无法解析")?;
+            .with_context(|| format!("API unavailable: {path}"))?;
+        let body: Value = response.json().context("Invalid API response")?;
         if let Some(code) = body.get("code").and_then(Value::as_i64)
             && code != 200
         {
-            let message = body
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("接口请求失败");
-            bail!("{message}（code {code}）");
+            bail!("API error {code}");
         }
         Ok(body)
     }
@@ -151,11 +159,19 @@ fn normalize_track(value: &Value) -> Option<Track> {
         .or_else(|| value.get("dt"))
         .and_then(Value::as_u64)
         .unwrap_or_default();
+    let cover_url = value
+        .get("picUrl")
+        .or_else(|| value.get("coverUrl"))
+        .or_else(|| album_value.and_then(|album| album.get("picUrl")))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .replace("http://", "https://");
     Some(Track {
         id,
         name,
         artist,
         album,
+        cover_url,
         duration_ms,
     })
 }
@@ -190,14 +206,6 @@ fn string_value(value: &Value) -> Option<String> {
     }
 }
 
-fn deserialize_id<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Value::deserialize(deserializer)?;
-    string_value(&value).ok_or_else(|| serde::de::Error::custom("歌曲 ID 必须是字符串或数字"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,20 +223,20 @@ mod tests {
         let track = normalize_track(&modern).unwrap();
         assert_eq!(track.id, "42");
         assert_eq!(track.artist, "A / B");
+        assert_eq!(track.cover_url, "");
         assert_eq!(track.duration_ms, 123_000);
     }
 
     #[test]
-    fn reads_legacy_numeric_track_id() {
-        let track: Track = serde_json::from_value(json!({
+    fn normalizes_flat_cover_url() {
+        let track = normalize_track(&json!({
             "id": 42,
             "name": "Song",
-            "artist": "Artist",
+            "artists": "Artist",
             "album": "Album",
-            "duration": 123_000
+            "picUrl": "http://example.com/cover.jpg"
         }))
         .unwrap();
-        assert_eq!(track.id, "42");
-        assert_eq!(track.duration_ms, 123_000);
+        assert_eq!(track.cover_url, "https://example.com/cover.jpg");
     }
 }

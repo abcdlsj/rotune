@@ -4,40 +4,24 @@ mod player;
 mod storage;
 mod ui;
 
-use std::{io, panic};
+use eframe::egui;
 
-use anyhow::Result;
-use crossterm::{
-    execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
-};
-use ratatui::{Terminal, backend::CrosstermBackend};
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Coda")
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([900.0, 620.0]),
+        ..Default::default()
+    };
 
-fn main() -> Result<()> {
-    install_panic_hook();
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
-
-    let result = app::App::new().and_then(|mut app| app.run(&mut terminal));
-    restore_terminal()?;
-    result
-}
-
-fn restore_terminal() -> Result<()> {
-    disable_raw_mode()?;
-    execute!(io::stdout(), LeaveAlternateScreen)?;
-    Ok(())
-}
-
-fn install_panic_hook() {
-    let original = panic::take_hook();
-    panic::set_hook(Box::new(move |info| {
-        let _ = restore_terminal();
-        original(info);
-    }));
+    eframe::run_native(
+        "Coda",
+        options,
+        Box::new(|creation_context| {
+            Ok(Box::new(app::App::new(creation_context).map_err(
+                Box::<dyn std::error::Error + Send + Sync>::from,
+            )?))
+        }),
+    )
 }

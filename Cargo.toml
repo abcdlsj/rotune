@@ -1,23 +1,22 @@
 [package]
-name = "rotune"
+name = "coda"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "An iPod-inspired terminal music player"
+description = "An iPod-inspired desktop music player"
 license = "MIT"
-repository = "https://github.com/abcdlsj/rotune"
-keywords = ["music", "tui", "player", "ratatui"]
-categories = ["command-line-utilities", "multimedia::audio"]
+repository = "https://github.com/abcdlsj/coda"
+keywords = ["music", "desktop", "player", "egui"]
+categories = ["multimedia::audio", "gui"]
 
 [dependencies]
 anyhow = "1.0"
-crossterm = "0.28"
+eframe = "0.33.3"
 home = "0.5"
-ratatui = "0.29"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-unicode-width = "0.2"
 
 [dev-dependencies]
 tempfile = "3.23"

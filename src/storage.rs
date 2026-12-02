@@ -10,9 +10,9 @@ const MAX_PLAY_HISTORY: usize = 50;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct State {
-    #[serde(default, alias = "search")]
+    #[serde(default)]
     pub search_history: Vec<String>,
-    #[serde(default, alias = "play")]
+    #[serde(default)]
     pub play_history: Vec<Track>,
     #[serde(default)]
     pub queue: Vec<Track>,
@@ -22,26 +22,16 @@ pub struct State {
 
 impl State {
     pub fn load() -> Self {
-        let path = state_path();
-        let current = read_state(&path);
-        if current.is_some() {
-            return current.unwrap_or_default();
-        }
-
-        // 只在首次运行时读取旧版 Kazam 历史，避免改名后丢失用户数据。
-        let legacy = home::home_dir()
-            .map(|home| home.join(".config/kazam/history.json"))
-            .and_then(|path| read_state(&path));
-        legacy.unwrap_or_default()
+        read_state(&state_path()).unwrap_or_default()
     }
 
     pub fn save(&self) -> Result<()> {
         let path = state_path();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).context("无法创建 Rotune 配置目录")?;
+            fs::create_dir_all(parent).context("Could not create config directory")?;
         }
-        let payload = serde_json::to_string_pretty(self).context("无法序列化播放器状态")?;
-        fs::write(&path, payload).with_context(|| format!("无法写入 {}", path.display()))
+        let payload = serde_json::to_string_pretty(self).context("Could not encode state")?;
+        fs::write(&path, payload).with_context(|| format!("Could not write {}", path.display()))
     }
 
     pub fn remember_search(&mut self, keyword: String) {
@@ -60,7 +50,7 @@ impl State {
 pub fn state_path() -> PathBuf {
     home::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(".config/rotune/state.json")
+        .join(".config/coda/state.json")
 }
 
 fn read_state(path: &PathBuf) -> Option<State> {
@@ -80,5 +70,10 @@ mod tests {
         state.remember_search("two".into());
         state.remember_search("one".into());
         assert_eq!(state.search_history, ["one", "two"]);
+    }
+
+    #[test]
+    fn uses_coda_state_directory() {
+        assert!(state_path().ends_with(".config/coda/state.json"));
     }
 }
